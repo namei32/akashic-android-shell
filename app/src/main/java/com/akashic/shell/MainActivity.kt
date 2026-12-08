@@ -214,6 +214,9 @@ class MainActivity : Activity(), RemoteHost, PanelHost {
         .put("navHandleAssistEnabled", prefs.navHandleAssistEnabled)
         .put("navHandleAssistActive", ShellHelperHub.navHandleOverrideActive)
         .put("navHandleAssistStatus", ShellHelperHub.navHandleStatusText)
+        .put("locationTrackingEnabled", prefs.locationTrackingEnabled)
+        .put("locationPermission", locationPermissionState())
+        .put("lastLocationSummary", DeviceEventBroker.lastLocationLabel())
         .put("deviceId", PhoneBridgeController.deviceId(this))
         .put("version", BuildInfo.VERSION)
         .toString()
@@ -231,6 +234,12 @@ class MainActivity : Activity(), RemoteHost, PanelHost {
         val ops = getSystemService(AppOpsManager::class.java) ?: return false
         ops.unsafeCheckOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), packageName) == AppOpsManager.MODE_ALLOWED
     }.getOrDefault(false)
+
+    private fun locationPermissionState(): String = when {
+        DeviceEventBroker.hasBackgroundLocationPermission(this) -> "background"
+        DeviceEventBroker.hasLocationPermission(this) -> "foreground"
+        else -> "none"
+    }
 
     // granted：可以通知；prompt：还能弹系统授权框；blocked：只能去系统设置里打开。
     private fun notificationPermission(): String {
@@ -340,10 +349,30 @@ class MainActivity : Activity(), RemoteHost, PanelHost {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode != REQUEST_NOTIFICATIONS) return
-        if (Notifications.canPost(this) && panelMode == PanelMode.SETTINGS) prefs.setNotificationsWanted(true)
-        NotifyService.sync(this)
-        refreshPanel()
+        when (requestCode) {
+            REQUEST_NOTIFICATIONS -> {
+                if (Notifications.canPost(this) && panelMode == PanelMode.SETTINGS) prefs.setNotificationsWanted(true)
+                NotifyService.sync(this)
+                refreshPanel()
+            }
+            REQUEST_LOCATION -> {
+                if (DeviceEventBroker.hasLocationPermission(this)) {
+                    prefs.setLocationTrackingEnabled(true)
+                    NotifyService.sync(this)
+                    DeviceEventBroker.syncLocationTracking(this)
+                    Toast.makeText(this, "位置权限已开启；建议再授予「始终允许」以便后台感知", Toast.LENGTH_LONG).show()
+                } else {
+                    prefs.setLocationTrackingEnabled(false)
+                    Toast.makeText(this, "未授予位置权限", Toast.LENGTH_SHORT).show()
+                }
+                refreshPanel()
+            }
+            REQUEST_BACKGROUND_LOCATION -> {
+                NotifyService.sync(this)
+                DeviceEventBroker.syncLocationTracking(this)
+                refreshPanel()
+            }
+        }
     }
 
     override fun openNotificationSettings() {
@@ -438,6 +467,55 @@ class MainActivity : Activity(), RemoteHost, PanelHost {
     override fun openAssistantSettings() {
         if (!launch(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS))) {
             launch(Intent(Settings.ACTION_SETTINGS))
+        }
+    }
+
+    override fun setLocationTracking(enable: Boolean) {
+        if (enable && !DeviceEventBroker.hasLocationPermission(this)) {
+            requestLocationPermission()
+            return
+        }
+        prefs.setLocationTrackingEnabled(enable)
+        NotifyService.sync(this)
+        DeviceEventBroker.syncLocationTracking(this)
+        refreshPanel()
+    }
+
+    override fun requestLocationPermission() {
+        if (DeviceEventBroker.hasLocationPermission(this)) {
+            requestBackgroundLocationPermission()
+            return
+        }
+        requestPermissions(
+            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION),
+            REQUEST_LOCATION,
+        )
+    }
+
+    override fun requestBackgroundLocationPermission() {
+        if (!DeviceEventBroker.hasLocationPermission(this)) {
+            requestLocationPermission()
+            return
+        }
+        if (DeviceEventBroker.hasBackgroundLocationPermission(this)) {
+            val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
+            if (!launch(intent)) launch(Intent(Settings.ACTION_SETTINGS))
+            return
+        }
+        requestPermissions(arrayOf(Manifest.permission.ACCESS_BACKGROUND_LOCATION), REQUEST_BACKGROUND_LOCATION)
+    }
+
+    override fun reportLocationNow() {
+        if (!DeviceEventBroker.hasLocationPermission(this)) {
+            requestLocationPermission()
+            return
+        }
+        Toast.makeText(this, "正在获取当前位置…", Toast.LENGTH_SHORT).show()
+        DeviceEventBroker.triggerManualLocation(this) { _, msg ->
+            runOnUiThread {
+                Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                refreshPanel()
+            }
         }
     }
 
@@ -551,6 +629,8 @@ class MainActivity : Activity(), RemoteHost, PanelHost {
         const val PANEL_URL = "file:///android_asset/shell.html"
         const val REQUEST_FILES = 10
         const val REQUEST_NOTIFICATIONS = 11
+        const val REQUEST_LOCATION = 12
+        const val REQUEST_BACKGROUND_LOCATION = 13
         const val PAGE_COLOR_SCRIPT = "(function(){var c=[document.body,document.documentElement]" +
             ".map(function(e){return e?getComputedStyle(e).backgroundColor:''})" +
             ".filter(function(v){return v&&v!=='transparent'&&v.indexOf('rgba(0, 0, 0, 0)')<0});return c[0]||''})()"

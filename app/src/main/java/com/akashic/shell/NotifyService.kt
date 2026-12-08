@@ -49,12 +49,18 @@ class NotifyService : Service() {
         if (!notificationsEnabled) ShellStatus.update(ConnectionState.STOPPED)
         val notification = ongoingNotification()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(Notifications.ONGOING_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING)
+            val fgsType = if (prefs.locationTrackingEnabled && DeviceEventBroker.hasLocationPermission(this)) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
+            }
+            startForeground(Notifications.ONGOING_ID, notification, fgsType)
         } else {
             startForeground(Notifications.ONGOING_ID, notification)
         }
-        // 系统以 null intent 重建 sticky 服务时，也必须恢复控制桥。
+        // 系统以 null intent 重建 sticky 服务时，也必须恢复控制桥与位置感知。
         PhoneBridgeController.sync(this)
+        DeviceEventBroker.syncLocationTracking(this)
         if (!shouldRun(this)) {
             stopSelf()
             return START_NOT_STICKY
@@ -74,6 +80,7 @@ class NotifyService : Service() {
         running = false
         notificationsEnabled = false
         PhoneBridgeController.stop()
+        DeviceEventBroker.stopLocationTracking()
         networkCallback?.let { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it) }
         wakeUp(abort = true)
         ShellStatus.update(ConnectionState.STOPPED)

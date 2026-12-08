@@ -281,6 +281,23 @@
       </div>
       <div class="row">
         <div class="text">
+          <div class="title">低功耗位置感知（学校 / 工位）</div>
+          <div class="sub" id="st-loc-sub">未开启：开启后在切 Wi-Fi 或显著位移时低功耗上报坐标，不依赖 Google 服务</div>
+        </div>
+        <label class="switch"><input id="st-loc-toggle" type="checkbox" aria-label="低功耗位置感知"><span></span></label>
+      </div>
+      <div class="row">
+        <div class="text">
+          <div class="title">后台定位与手动校准</div>
+          <div class="sub" id="st-loc-last">尚未上报坐标</div>
+        </div>
+        <div style="display:flex;gap:8px;flex-shrink:0">
+          <button class="small" id="st-loc-perm" type="button">权限</button>
+          <button class="small" id="st-loc-now" type="button">立即上报</button>
+        </div>
+      </div>
+      <div class="row">
+        <div class="text">
           <div class="title">按住底部横条唤起 Akashic</div>
           <div class="sub" id="st-nav-assist-sub">未接管（默认圈定即搜）</div>
         </div>
@@ -507,6 +524,23 @@
     $("st-nl").textContent = state.notificationListenerEnabled ? "管理" : "去开启";
     $("st-usage-sub").textContent = state.usageStatsGranted ? "已开启：可查询应用使用时长会话" : "未开启：开启后可统计前台应用时长（无线调试配对会自动授予）";
     $("st-usage").textContent = state.usageStatsGranted ? "管理" : "去开启";
+    var locPerm = state.locationPermission || "none";
+    $("st-loc-toggle").checked = !!state.locationTrackingEnabled && locPerm !== "none";
+    if (locPerm === "background") {
+      $("st-loc-sub").textContent = state.locationTrackingEnabled
+        ? "已开启（始终允许后台定位）：切 Wi-Fi / 显著位移时低功耗上报"
+        : "已授后台定位权限，开关当前已关闭";
+      $("st-loc-perm").textContent = "管理";
+    } else if (locPerm === "foreground") {
+      $("st-loc-sub").textContent = state.locationTrackingEnabled
+        ? "已开启（仅前台定位）：建议点下方「后台允许」以支持熄屏围栏"
+        : "仅前台定位权限，开关当前已关闭";
+      $("st-loc-perm").textContent = "后台允许";
+    } else {
+      $("st-loc-sub").textContent = "未授权：开启后在切 Wi-Fi 或显著位移时低功耗上报坐标，并解锁 Wi-Fi 名称";
+      $("st-loc-perm").textContent = "去授权";
+    }
+    $("st-loc-last").textContent = state.lastLocationSummary ? ("最近：" + state.lastLocationSummary) : "尚未上报坐标（到学校或工位后可点「立即上报」校准）";
     $("st-nav-assist-toggle").checked = !!state.navHandleAssistEnabled;
     $("st-nav-assist-sub").textContent = state.navHandleAssistStatus || (state.navHandleAssistActive ? "已接管：按住底部横条唤起 Akashic" : "未接管（默认圈定即搜）");
     $("st-version").textContent = state.version || "";
@@ -605,6 +639,12 @@
   $("st-adb-open").addEventListener("click", function () { shell.openWirelessDebuggingSettings(); });
   $("st-nl").addEventListener("click", function () { shell.openNotificationListenerSettings(); });
   $("st-usage").addEventListener("click", function () { shell.openUsageAccessSettings(); });
+  $("st-loc-toggle").addEventListener("change", function (event) { shell.setLocationTracking(!!event.target.checked); });
+  $("st-loc-perm").addEventListener("click", function () {
+    if (state.locationPermission === "none") shell.requestLocationPermission();
+    else shell.requestBackgroundLocationPermission();
+  });
+  $("st-loc-now").addEventListener("click", function () { shell.reportLocationNow(); });
   $("st-nav-assist-toggle").addEventListener("change", function (e) { shell.setNavHandleAssist(!!e.target.checked); });
   $("st-assistant-open").addEventListener("click", function () { shell.openAssistantSettings(); });
   $("st-adb-pair").addEventListener("click", function () {

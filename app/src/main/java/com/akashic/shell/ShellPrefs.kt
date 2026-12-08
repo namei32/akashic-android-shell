@@ -19,6 +19,7 @@ class ShellPrefs(context: Context) {
     val lastAdbConnectPort: Int get() = prefs.getInt(KEY_ADB_PORT, 0)
     val navHandleAssistEnabled: Boolean get() = prefs.getBoolean(KEY_NAV_HANDLE_ASSIST, false)
     val navHandleOwnedByUs: Boolean get() = prefs.getBoolean(KEY_NAV_HANDLE_OWNED, false)
+    val locationTrackingEnabled: Boolean get() = prefs.getBoolean(KEY_LOCATION_TRACKING, false)
 
     // Activity 与 Service 共用同一个 SharedPreferences 锁，切换地址与保存进度不能交错。
     fun selectServer(url: String, autoConnect: Boolean) = synchronized(prefs) {
@@ -80,6 +81,10 @@ class ShellPrefs(context: Context) {
         prefs.edit().putBoolean(KEY_NAV_HANDLE_OWNED, owned).apply()
     }
 
+    fun setLocationTrackingEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_LOCATION_TRACKING, enabled).apply()
+    }
+
     private companion object {
         const val KEY_AUTO_CONNECT = "auto_connect"
         const val KEY_SERVER = "server_url"
@@ -93,5 +98,6 @@ class ShellPrefs(context: Context) {
         const val KEY_ADB_PORT = "adb_connect_port"
         const val KEY_NAV_HANDLE_ASSIST = "nav_handle_assist_enabled"
         const val KEY_NAV_HANDLE_OWNED = "nav_handle_owned_by_us"
+        const val KEY_LOCATION_TRACKING = "location_tracking_enabled"
     }
 }

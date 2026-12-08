@@ -1,5 +1,7 @@
 package com.akashic.shell
 
+import android.Manifest
+import android.annotation.SuppressLint
 import android.app.AppOpsManager
 import android.app.job.JobInfo
 import android.app.job.JobParameters
@@ -16,11 +18,16 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.wifi.WifiInfo
 import android.os.Build
+import android.os.CancellationSignal
+import android.os.HandlerThread
 import android.os.Process
 import android.os.SystemClock
 import android.util.Log
@@ -28,6 +35,7 @@ import android.webkit.CookieManager
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
@@ -49,6 +57,8 @@ private data class SubscriptionRule(
     val ignoreOngoing: Boolean,
     val opsFilter: Set<String>?,
     val minDurationS: Int,
+    val minDistanceM: Int,
+    val maxAccuracyM: Int,
     val autoCancel: Boolean,
     val redact: String,
     val cooldownS: Int,
@@ -92,6 +102,12 @@ object DeviceEventBroker {
     private const val KV_RULES_JSON = "rules_json"
     private const val KV_RULES_VERSION = "rules_version"
     private const val KV_USAGE_CURSOR = "usage_cursor_ms"
+    private const val KV_LAST_LOC_LAT = "last_loc_lat"
+    private const val KV_LAST_LOC_LON = "last_loc_lon"
+    private const val KV_LAST_LOC_NET = "last_loc_net"
+    private const val KV_LAST_LOC_SUMMARY = "last_loc_summary"
+    private const val LOC_MIN_TIME_MS = 10 * 60_000L
+    private const val LOC_MIN_DISTANCE_M = 200f
 
     @Volatile private var appContext: Context? = null
     @Volatile private var db: EventDbHelper? = null
@@ -103,8 +119,14 @@ object DeviceEventBroker {
         Thread(r, "AkashicEventFlush").apply { isDaemon = true }
     }
     @Volatile private var scheduledFlush: ScheduledFuture<*>? = null
+    @Volatile private var scheduledNetworkFix: ScheduledFuture<*>? = null
     @Volatile private var contextReceiversRegistered = false
+    @Volatile private var locationListenersRegistered = false
+    @Volatile private var locationThread: HandlerThread? = null
+    @Volatile private var passiveLocListener: LocationListener? = null
+    @Volatile private var moveLocListener: LocationListener? = null
     @Volatile private var lastNetworkSummary: String = ""
+    @Volatile private var lastLocationPreview: String = ""
     @Volatile private var lastUid2000ForegroundAtMs: Long = 0L
 
     private val shellSink = object : IAkashicEventSink.Stub() {
@@ -122,7 +144,11 @@ object DeviceEventBroker {
         val helper = EventDbHelper(app)
         db = helper
         loadPersistedRules(helper)
+        lastLocationPreview = runCatching {
+            helper.readableDatabase.use { rdb -> readKv(rdb, KV_LAST_LOC_SUMMARY) }.orEmpty()
+        }.getOrDefault("")
         registerContextAdapters(app)
+        syncLocationTracking(app)
         schedulePeriodicFlush(app)
         ShellHelperHub.shell?.let { attachShell(it) }
         ioExecutor.execute { catchUpUsageStats(app) }
@@ -182,7 +208,8 @@ object DeviceEventBroker {
               {"id":"app-sessions","enabled":true,"adapter":"foreground","package":"*","match":{"min_duration_s":15},"actions":{"redact":"full","cooldown_s":0,"delivery":"batch"}},
               {"id":"appops-sensors","enabled":true,"adapter":"appops","package":"*","exclude_packages":["com.google.android.as"],"match":{"ops":["FINE_LOCATION","CAMERA","RECORD_AUDIO"]},"actions":{"redact":"full","cooldown_s":120,"delivery":"batch"}},
               {"id":"media-playback","enabled":true,"adapter":"media","package":"*","match":{},"actions":{"redact":"full","cooldown_s":5,"delivery":"batch"}},
-              {"id":"device-context","enabled":true,"adapter":"device","package":null,"match":{},"actions":{"redact":"full","cooldown_s":5,"delivery":"batch"}}
+              {"id":"device-context","enabled":true,"adapter":"device","package":null,"match":{},"actions":{"redact":"full","cooldown_s":5,"delivery":"batch"}},
+              {"id":"location-context","enabled":true,"adapter":"location","package":null,"match":{"min_distance_m":200,"max_accuracy_m":150},"actions":{"redact":"full","cooldown_s":120,"delivery":"batch"}}
             ]
             """.trimIndent()
         )
@@ -235,6 +262,8 @@ object DeviceEventBroker {
                     ignoreOngoing = match.optBoolean("ignore_ongoing", true),
                     opsFilter = opsFilter,
                     minDurationS = match.optInt("min_duration_s", 0),
+                    minDistanceM = match.optInt("min_distance_m", 200),
+                    maxAccuracyM = match.optInt("max_accuracy_m", 150),
                     autoCancel = actions.optBoolean("auto_cancel", false),
                     redact = actions.optString("redact", "full"),
                     cooldownS = actions.optInt("cooldown_s", 0),
@@ -800,6 +829,299 @@ object DeviceEventBroker {
         val title = if (ssid.isNotEmpty()) "连接 Wi-Fi：$ssid" else "网络切换：$transport"
         onDeviceContextEvent("network_changed", title, summary, payload)
         if (transport == "wifi") flushAsync("wifi")
+        scheduleNetworkLocationSample(transport, ssid)
+    }
+
+    fun hasLocationPermission(context: Context): Boolean {
+        val fine = context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        val coarse = context.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        return fine || coarse
+    }
+
+    fun hasBackgroundLocationPermission(context: Context): Boolean {
+        if (!hasLocationPermission(context)) return false
+        return context.checkSelfPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION) == PackageManager.PERMISSION_GRANTED
+    }
+
+    fun lastLocationLabel(): String = lastLocationPreview
+
+    @SuppressLint("MissingPermission")
+    @Synchronized
+    fun syncLocationTracking(context: Context) {
+        val app = context.applicationContext
+        if (appContext == null) init(app)
+        val enabled = ShellPrefs(app).locationTrackingEnabled
+        if (!enabled || !hasLocationPermission(app)) {
+            stopLocationTracking()
+            return
+        }
+        if (locationListenersRegistered) return
+        val lm = app.getSystemService(LocationManager::class.java) ?: return
+        val thread = locationThread?.takeIf { it.isAlive } ?: HandlerThread("AkashicLocation").apply {
+            isDaemon = true
+            start()
+            locationThread = this
+        }
+        val looper = thread.looper
+
+        val passive = LocationListener { loc ->
+            ioExecutor.execute { onLocationFix(loc, trigger = "passive", forceFlush = false) }
+        }
+        val mover = LocationListener { loc ->
+            ioExecutor.execute { onLocationFix(loc, trigger = "move", forceFlush = false) }
+        }
+
+        var attachedAny = false
+        if (runCatching { lm.allProviders.contains(LocationManager.PASSIVE_PROVIDER) }.getOrDefault(false)) {
+            runCatching {
+                lm.requestLocationUpdates(LocationManager.PASSIVE_PROVIDER, 60_000L, 100f, passive, looper)
+                passiveLocListener = passive
+                attachedAny = true
+            }.onFailure { Log.w(TAG, "PASSIVE_PROVIDER listen failed", it) }
+        }
+        val activeProvider = preferredLocationProvider(lm)
+        if (activeProvider != null) {
+            runCatching {
+                lm.requestLocationUpdates(activeProvider, LOC_MIN_TIME_MS, LOC_MIN_DISTANCE_M, mover, looper)
+                moveLocListener = mover
+                attachedAny = true
+            }.onFailure { Log.w(TAG, "$activeProvider listen failed", it) }
+        }
+        locationListenersRegistered = attachedAny
+        if (attachedAny) {
+            Log.i(TAG, "LocationAdapter started (provider=$activeProvider)")
+        }
+    }
+
+    @Synchronized
+    fun stopLocationTracking() {
+        scheduledNetworkFix?.cancel(false)
+        scheduledNetworkFix = null
+        val ctx = appContext
+        val lm = ctx?.getSystemService(LocationManager::class.java)
+        passiveLocListener?.let { listener ->
+            runCatching { lm?.removeUpdates(listener) }
+        }
+        moveLocListener?.let { listener ->
+            runCatching { lm?.removeUpdates(listener) }
+        }
+        passiveLocListener = null
+        moveLocListener = null
+        locationListenersRegistered = false
+        locationThread?.quitSafely()
+        locationThread = null
+    }
+
+    fun triggerManualLocation(context: Context, onResult: (Boolean, String) -> Unit) {
+        val app = context.applicationContext
+        if (appContext == null) init(app)
+        if (!hasLocationPermission(app)) {
+            onResult(false, "请先授予位置权限")
+            return
+        }
+        requestSingleLocation(app, trigger = "manual", forceFlush = true, netHint = lastNetworkSummary, onResult = onResult)
+    }
+
+    private fun scheduleNetworkLocationSample(transport: String, ssid: String) {
+        val app = appContext ?: return
+        if (!ShellPrefs(app).locationTrackingEnabled || !hasLocationPermission(app)) return
+        val hint = if (ssid.isNotEmpty()) "$transport|$ssid" else transport
+        synchronized(this) {
+            scheduledNetworkFix?.cancel(false)
+            scheduledNetworkFix = ioExecutor.schedule({
+                requestSingleLocation(app, trigger = "network_change", forceFlush = true, netHint = hint, onResult = null)
+            }, 3_000L, TimeUnit.MILLISECONDS)
+        }
+    }
+
+    private fun preferredLocationProvider(lm: LocationManager): String? {
+        val all = runCatching { lm.allProviders }.getOrDefault(emptyList())
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && LocationManager.FUSED_PROVIDER in all) {
+            return LocationManager.FUSED_PROVIDER
+        }
+        if (LocationManager.NETWORK_PROVIDER in all && runCatching { lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER) }.getOrDefault(false)) {
+            return LocationManager.NETWORK_PROVIDER
+        }
+        if (LocationManager.GPS_PROVIDER in all && runCatching { lm.isProviderEnabled(LocationManager.GPS_PROVIDER) }.getOrDefault(false)) {
+            return LocationManager.GPS_PROVIDER
+        }
+        return all.firstOrNull { it != LocationManager.PASSIVE_PROVIDER }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun requestSingleLocation(
+        app: Context,
+        trigger: String,
+        forceFlush: Boolean,
+        netHint: String,
+        onResult: ((Boolean, String) -> Unit)?,
+    ) {
+        if (!hasLocationPermission(app)) {
+            onResult?.invoke(false, "未获得位置权限")
+            return
+        }
+        val lm = app.getSystemService(LocationManager::class.java)
+        if (lm == null) {
+            onResult?.invoke(false, "系统定位服务不可用")
+            return
+        }
+        val provider = preferredLocationProvider(lm)
+        if (provider == null) {
+            onResult?.invoke(false, "没有可用的定位提供器，请开启系统位置信息")
+            return
+        }
+        val signal = CancellationSignal()
+        val timeoutTask = ioExecutor.schedule({ signal.cancel() }, 15_000L, TimeUnit.MILLISECONDS)
+        runCatching {
+            lm.getCurrentLocation(provider, signal, ioExecutor) { loc ->
+                timeoutTask.cancel(false)
+                val resolved = loc ?: fallbackLastKnownLocation(lm)
+                if (resolved == null) {
+                    onResult?.invoke(false, "暂时获取不到坐标，请确认已开启系统位置信息")
+                    return@getCurrentLocation
+                }
+                val summary = onLocationFix(resolved, trigger = trigger, forceFlush = forceFlush, netOverride = netHint)
+                if (summary != null) {
+                    onResult?.invoke(true, "已上报：$summary")
+                } else {
+                    onResult?.invoke(false, "未匹配到启用的 location 订阅规则或定位精度不足")
+                }
+            }
+        }.onFailure { err ->
+            timeoutTask.cancel(false)
+            Log.w(TAG, "getCurrentLocation($provider) failed", err)
+            onResult?.invoke(false, "获取定位失败：${err.message ?: err.javaClass.simpleName}")
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun fallbackLastKnownLocation(lm: LocationManager): Location? {
+        val candidates = listOfNotNull(
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) LocationManager.FUSED_PROVIDER else null,
+            LocationManager.NETWORK_PROVIDER,
+            LocationManager.GPS_PROVIDER,
+            LocationManager.PASSIVE_PROVIDER,
+        )
+        var best: Location? = null
+        for (p in candidates) {
+            val loc = runCatching { lm.getLastKnownLocation(p) }.getOrNull() ?: continue
+            if (best == null || loc.time > best.time) best = loc
+        }
+        return best
+    }
+
+    private fun onLocationFix(
+        loc: Location,
+        trigger: String,
+        forceFlush: Boolean,
+        netOverride: String? = null,
+    ): String? {
+        val ctx = appContext ?: return null
+        val helper = db ?: return null
+        val nowMs = if (loc.time > 0L) loc.time else System.currentTimeMillis()
+        val activeRules = matchingRules("location", "", nowMs)
+        if (activeRules.isEmpty()) return null
+
+        val lat = loc.latitude
+        val lon = loc.longitude
+        val accuracyM = if (loc.hasAccuracy()) loc.accuracy.toInt() else -1
+        val provider = loc.provider.orEmpty().ifEmpty { "unknown" }
+        val netSummary = (netOverride ?: lastNetworkSummary).trim()
+        val manual = trigger == "manual"
+
+        val prev = runCatching {
+            helper.readableDatabase.use { rdb ->
+                Triple(
+                    readKv(rdb, KV_LAST_LOC_LAT)?.toDoubleOrNull(),
+                    readKv(rdb, KV_LAST_LOC_LON)?.toDoubleOrNull(),
+                    readKv(rdb, KV_LAST_LOC_NET).orEmpty(),
+                )
+            }
+        }.getOrDefault(Triple(null, null, ""))
+
+        val firstEver = prev.first == null || prev.second == null
+        var movedM = 0f
+        if (!firstEver) {
+            val out = FloatArray(1)
+            Location.distanceBetween(prev.first!!, prev.second!!, lat, lon, out)
+            movedM = out[0]
+        }
+        val netChanged = !firstEver && netSummary.isNotEmpty() && netSummary != prev.third
+
+        val coords = String.format(Locale.US, "%.5f,%.5f", lat, lon)
+        val parts = ArrayList<String>(4)
+        parts.add(coords)
+        if (accuracyM >= 0) parts.add("精度 ${accuracyM}m")
+        parts.add(provider)
+        if (netSummary.isNotEmpty()) parts.add(netSummary)
+        val fullSummary = parts.joinToString(" · ")
+
+        val title = when (trigger) {
+            "manual" -> "位置更新 · 手动上报"
+            "network_change" -> if (netSummary.startsWith("wifi")) "位置更新 · 切换 Wi-Fi" else "位置更新 · 切换网络"
+            "passive" -> "位置更新"
+            else -> "位置更新 · 位移"
+        }
+
+        val payload = JSONObject()
+            .put("lat", lat)
+            .put("lon", lon)
+            .put("provider", provider)
+            .put("trigger", trigger)
+        if (accuracyM >= 0) payload.put("accuracy_m", accuracyM)
+        if (netSummary.isNotEmpty()) payload.put("network", netSummary)
+        if (!firstEver) payload.put("moved_m", movedM.toInt())
+
+        val latBucket = String.format(Locale.US, "%.3f", lat)
+        val lonBucket = String.format(Locale.US, "%.3f", lon)
+        val minuteBucket = nowMs / 60_000L
+
+        var enqueuedAny = false
+        var wantImmediateFlush = forceFlush
+        for (rule in activeRules) {
+            if (!manual && accuracyM >= 0 && rule.maxAccuracyM > 0 && accuracyM > rule.maxAccuracyM) continue
+            if (!manual && !firstEver && !netChanged && movedM < rule.minDistanceM) continue
+            if (!EventRuleMatcher.matchesContent(rule.titleRegex, rule.textRegex, title, fullSummary)) continue
+            if (!manual && !passCooldown("${rule.id}:location", rule.cooldownS)) continue
+            val outSummary = redactText(rule.redact, fullSummary)
+            val outPayload = if (rule.redact == "metadata_only") JSONObject() else payload
+            val eventId = if (manual) {
+                "loc:manual:${latBucket}_${lonBucket}:$nowMs"
+            } else {
+                "loc:${rule.id}:${latBucket}_${lonBucket}:${minuteBucket}:$trigger"
+            }
+            if (enqueueEvent(
+                    eventId = eventId,
+                    tsMs = nowMs,
+                    adapter = "location",
+                    eventType = "location_$trigger",
+                    ruleId = rule.id,
+                    packageName = "",
+                    title = title,
+                    summary = outSummary,
+                    payload = outPayload,
+                    delivery = if (forceFlush) "realtime" else rule.delivery,
+                )
+            ) {
+                enqueuedAny = true
+                if (rule.delivery == "realtime") wantImmediateFlush = true
+            }
+        }
+
+        if (enqueuedAny) {
+            lastLocationPreview = fullSummary
+            runCatching {
+                helper.writableDatabase.use { wdb ->
+                    saveKv(wdb, KV_LAST_LOC_LAT, lat.toString())
+                    saveKv(wdb, KV_LAST_LOC_LON, lon.toString())
+                    saveKv(wdb, KV_LAST_LOC_NET, netSummary)
+                    saveKv(wdb, KV_LAST_LOC_SUMMARY, fullSummary)
+                }
+            }
+            if (wantImmediateFlush) flushAsync("location_$trigger")
+            return coords
+        }
+        return null
     }
 
     private fun schedulePeriodicFlush(app: Context) {
