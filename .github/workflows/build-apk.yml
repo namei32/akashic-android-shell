@@ -1,0 +1,41 @@
+name: Build Akashic Android Shell APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - codex/**
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Make gradlew executable
+        run: chmod +x ./gradlew
+
+      - name: Run unit self-tests and assemble release APK
+        run: ./gradlew testDebugUnitTest assembleRelease --no-daemon
+
+      - name: Prepare versioned APK
+        run: |
+          VERSION=$(grep -oE 'versionName = "[^"]+"' app/build.gradle.kts | head -n1 | cut -d'"' -f2)
+          cp app/build/outputs/apk/release/app-release.apk "akashic-shell-v${VERSION}.apk"
+          ls -lh "akashic-shell-v${VERSION}.apk"
+
+      - name: Upload release APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: akashic-shell-apk
+          path: akashic-shell-v*.apk
+          if-no-files-found: error
