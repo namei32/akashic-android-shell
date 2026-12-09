@@ -28,6 +28,10 @@ interface PanelHost {
     fun pairWirelessDebugging(code: String, portText: String)
     fun setNavHandleAssist(enable: Boolean)
     fun openAssistantSettings()
+    fun setLocationTracking(enable: Boolean)
+    fun requestLocationPermission()
+    fun requestBackgroundLocationPermission()
+    fun reportLocationNow()
 }
 
 // JS 回调运行在 WebView 的桥线程上，这里统一切回主线程。
@@ -56,6 +60,10 @@ class PanelBridge(private val host: PanelHost) {
     @JavascriptInterface fun pairWirelessDebugging(code: String, portText: String) = post { host.pairWirelessDebugging(code, portText) }
     @JavascriptInterface fun setNavHandleAssist(enable: Boolean) = post { host.setNavHandleAssist(enable) }
     @JavascriptInterface fun openAssistantSettings() = post { host.openAssistantSettings() }
+    @JavascriptInterface fun setLocationTracking(enable: Boolean) = post { host.setLocationTracking(enable) }
+    @JavascriptInterface fun requestLocationPermission() = post { host.requestLocationPermission() }
+    @JavascriptInterface fun requestBackgroundLocationPermission() = post { host.requestBackgroundLocationPermission() }
+    @JavascriptInterface fun reportLocationNow() = post { host.reportLocationNow() }
 
     private fun post(action: () -> Unit) {
         main.post(action)
