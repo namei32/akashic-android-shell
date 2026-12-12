@@ -51,6 +51,9 @@ open class AkashicAccessibilityService : AccessibilityService() {
     private val screenshotExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val lastUiEventByDisplay = ConcurrentHashMap<Int, Long>()
+    private val windowDisplayCache = ConcurrentHashMap<Int, Int>()
+    private val quietWatchLock = Any()
+    @Volatile private var quietWatchDepth = 0
     @Volatile private var lastScreenshotAttemptMs: Long = 0L
     private var fgBannerView: View? = null
     private var fgBannerLabel: TextView? = null
@@ -63,19 +66,77 @@ open class AkashicAccessibilityService : AccessibilityService() {
         PhoneBridgeController.notifyStateChanged()
     }
 
+    /** 仅在 Phone Use 动作等待界面稳定期间临时开启高频内容/滚动事件，平时零监听以免拖慢 WebView。 */
+    fun <T> withQuietWatch(block: () -> T): T {
+        synchronized(quietWatchLock) {
+            if (quietWatchDepth++ == 0) {
+                runCatching {
+                    serviceInfo = serviceInfo?.apply {
+                        eventTypes = ACTIVE_EVENT_TYPES
+                        notificationTimeout = 80
+                    }
+                }
+                refreshWindowDisplayCache()
+            }
+        }
+        return try {
+            block()
+        } finally {
+            synchronized(quietWatchLock) {
+                if (--quietWatchDepth <= 0) {
+                    quietWatchDepth = 0
+                    windowDisplayCache.clear()
+                    runCatching {
+                        serviceInfo = serviceInfo?.apply {
+                            eventTypes = IDLE_EVENT_TYPES
+                            notificationTimeout = 250
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun refreshWindowDisplayCache() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        runCatching {
+            val byDisplay = windowsOnAllDisplays
+            windowDisplayCache.clear()
+            for (i in 0 until byDisplay.size()) {
+                val dispId = byDisplay.keyAt(i)
+                val list = byDisplay.valueAt(i) ?: continue
+                for (win in list) {
+                    windowDisplayCache[win.id] = dispId
+                }
+            }
+        }
+    }
+
+    private fun resolveEventDisplayId(event: AccessibilityEvent): Int? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        val type = event.eventType
+        val winId = event.windowId
+        if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED || (winId >= 0 && !windowDisplayCache.containsKey(winId))) {
+            refreshWindowDisplayCache()
+        }
+        return if (winId >= 0) windowDisplayCache[winId] else null
+    }
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        val type = event?.eventType ?: return
+        if (quietWatchDepth <= 0) return
+        val e = event ?: return
+        val type = e.eventType
+        if (type == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
+            refreshWindowDisplayCache()
+            return
+        }
         if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
             type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
             type == AccessibilityEvent.TYPE_VIEW_SCROLLED ||
             type == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED
         ) {
             val now = SystemClock.uptimeMillis()
-            val dispId = runCatching {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    event.source?.window?.displayId
-                } else null
-            }.getOrNull()
+            val dispId = resolveEventDisplayId(e)
             if (dispId != null && dispId >= 0) {
                 lastUiEventByDisplay[dispId] = now
             }
@@ -519,6 +580,13 @@ open class AkashicAccessibilityService : AccessibilityService() {
 
     companion object {
         private const val SCREENSHOT_MIN_INTERVAL_MS = 1_050L
+        private const val IDLE_EVENT_TYPES =
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or AccessibilityEvent.TYPE_WINDOWS_CHANGED
+        private const val ACTIVE_EVENT_TYPES =
+            IDLE_EVENT_TYPES or
+                AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED or
+                AccessibilityEvent.TYPE_VIEW_SCROLLED or
+                AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED
         @Volatile var instance: AkashicAccessibilityService? = null
             private set
     }
