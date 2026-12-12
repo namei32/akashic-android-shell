@@ -327,4 +327,5 @@ private fun saveBytesToMediaStore(context: Context, bytes: ByteArray, mimeType: 
 
 object BuildInfo {
     val VERSION: String get() = BuildConfig.VERSION_NAME
+    val VERSION_CODE: Int get() = BuildConfig.VERSION_CODE
 }

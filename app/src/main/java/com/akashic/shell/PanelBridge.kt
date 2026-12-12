@@ -32,6 +32,9 @@ interface PanelHost {
     fun requestLocationPermission()
     fun requestBackgroundLocationPermission()
     fun reportLocationNow()
+    fun checkAppUpdate()
+    fun installAppUpdate()
+    fun openInstallPermissionSettings()
 }
 
 // JS 回调运行在 WebView 的桥线程上，这里统一切回主线程。
@@ -64,6 +67,9 @@ class PanelBridge(private val host: PanelHost) {
     @JavascriptInterface fun requestLocationPermission() = post { host.requestLocationPermission() }
     @JavascriptInterface fun requestBackgroundLocationPermission() = post { host.requestBackgroundLocationPermission() }
     @JavascriptInterface fun reportLocationNow() = post { host.reportLocationNow() }
+    @JavascriptInterface fun checkAppUpdate() = post { host.checkAppUpdate() }
+    @JavascriptInterface fun installAppUpdate() = post { host.installAppUpdate() }
+    @JavascriptInterface fun openInstallPermissionSettings() = post { host.openInstallPermissionSettings() }
 
     private fun post(action: () -> Unit) {
         main.post(action)

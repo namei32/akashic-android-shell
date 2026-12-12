@@ -12,4 +12,5 @@
 -keep class com.akashic.shell.AkashicNotificationListenerService { *; }
 -keep class com.akashic.shell.EventFlushJobService { *; }
 -keep class com.akashic.shell.AkashicAccessibilityService { *; }
+-keep class com.akashic.shell.UpdateInstallReceiver { *; }
 -keep class com.google.android.accessibility.selecttospeak.SelectToSpeakService { *; }

@@ -81,6 +81,7 @@ class MainActivity : Activity(), RemoteHost, PanelHost {
     override fun onResume() {
         super.onResume()
         ShellStatus.listener = ::refreshPanel
+        AppUpdater.listener = ::refreshPanel
         PhoneBridgeController.pipListener = { _, _, _ ->
             pipView.updateState(PhoneBridgeController::currentPipState)
         }
@@ -93,6 +94,7 @@ class MainActivity : Activity(), RemoteHost, PanelHost {
 
     override fun onPause() {
         ShellStatus.listener = null
+        AppUpdater.listener = null
         PhoneBridgeController.pipListener = null
         CookieManager.getInstance().flush()
         super.onPause()
@@ -223,6 +225,7 @@ class MainActivity : Activity(), RemoteHost, PanelHost {
         .put("lastLocationSummary", DeviceEventBroker.lastLocationLabel())
         .put("deviceId", PhoneBridgeController.deviceId(this))
         .put("version", BuildInfo.VERSION)
+        .put("update", AppUpdater.stateJson(this))
         .toString()
 
     private fun notificationListenerEnabled(): Boolean {
@@ -521,6 +524,18 @@ class MainActivity : Activity(), RemoteHost, PanelHost {
                 refreshPanel()
             }
         }
+    }
+
+    override fun checkAppUpdate() {
+        AppUpdater.checkForUpdate(this)
+    }
+
+    override fun installAppUpdate() {
+        AppUpdater.downloadAndInstall(this)
+    }
+
+    override fun openInstallPermissionSettings() {
+        AppUpdater.openInstallPermissionSettings(this)
     }
 
     private fun launch(intent: Intent): Boolean = try {
