@@ -861,45 +861,50 @@ object PhoneBridgeController {
                     }
                     lap("awake")
                     val a11yForWait = if (dispId >= Display.DEFAULT_DISPLAY) AkashicAccessibilityService.instance else null
-                    val beforeFingerprint = a11yForWait?.screenSignature(dispId)
                     val generation = displayGeneration
-                    val result = runAction(context, owner, dispId, target, act, payload)
-                    val textReadBack = result.text?.let { matchesText(it, dispId) } == true
-                    lap("action")
                     val wantImg = payload.optBoolean("include_screenshot", false)
-                    var unchanged = false
-                    val waitSpec = when {
-                        act == PhoneAction.LAUNCH_APP -> ChangeWaitSpec.LAUNCH
-                        act == PhoneAction.WAIT -> {
-                            val explicitMs = payload.optInt("duration_ms", 480).toLong().coerceIn(10L, 10_000L)
-                            SystemClock.sleep(explicitMs)
-                            timing.put("settle_ms", explicitMs)
-                            null
+                    fun <T> runWithQuietWatch(block: () -> T): T =
+                        if (a11yForWait != null) a11yForWait.withQuietWatch(block) else block()
+                    val (result, unchanged) = runWithQuietWatch {
+                        val beforeFingerprint = a11yForWait?.screenSignature(dispId)
+                        val actionResult = runAction(context, owner, dispId, target, act, payload)
+                        val textReadBack = actionResult.text?.let { matchesText(it, dispId) } == true
+                        lap("action")
+                        var didNotChange = false
+                        val waitSpec = when {
+                            act == PhoneAction.LAUNCH_APP -> ChangeWaitSpec.LAUNCH
+                            act == PhoneAction.WAIT -> {
+                                val explicitMs = payload.optInt("duration_ms", 480).toLong().coerceIn(10L, 10_000L)
+                                SystemClock.sleep(explicitMs)
+                                timing.put("settle_ms", explicitMs)
+                                null
+                            }
+                            textReadBack && !wantImg -> {
+                                timing.put("settle_ms", 0L)
+                                null
+                            }
+                            else -> ChangeWaitSpec.DEFAULT
                         }
-                        textReadBack && !wantImg -> {
-                            timing.put("settle_ms", 0L)
-                            null
+                        if (waitSpec != null) {
+                            if (a11yForWait != null && beforeFingerprint != null) {
+                                val waitRes = ChangeWait.awaitStableChange(
+                                    before = beforeFingerprint,
+                                    spec = waitSpec,
+                                    requireNonEmpty = act == PhoneAction.LAUNCH_APP,
+                                    nowMs = { SystemClock.uptimeMillis() },
+                                    sleepMs = { ms -> SystemClock.sleep(ms) },
+                                    quietForMs = { now -> a11yForWait.quietForMs(dispId, now) },
+                                    readFingerprint = { a11yForWait.screenSignature(dispId) },
+                                )
+                                timing.put("settle_ms", waitRes.waitedMs)
+                                timing.put("settled", waitRes.settled)
+                                didNotChange = !waitRes.changed && act in NO_CHANGE_SCREENSHOT
+                            } else {
+                                SystemClock.sleep(waitSpec.capMs)
+                                timing.put("settle_ms", waitSpec.capMs)
+                            }
                         }
-                        else -> ChangeWaitSpec.DEFAULT
-                    }
-                    if (waitSpec != null) {
-                        if (a11yForWait != null && beforeFingerprint != null) {
-                            val waitRes = ChangeWait.awaitStableChange(
-                                before = beforeFingerprint,
-                                spec = waitSpec,
-                                requireNonEmpty = act == PhoneAction.LAUNCH_APP,
-                                nowMs = { SystemClock.uptimeMillis() },
-                                sleepMs = { ms -> SystemClock.sleep(ms) },
-                                quietForMs = { now -> a11yForWait.quietForMs(dispId, now) },
-                                readFingerprint = { a11yForWait.screenSignature(dispId) },
-                            )
-                            timing.put("settle_ms", waitRes.waitedMs)
-                            timing.put("settled", waitRes.settled)
-                            unchanged = !waitRes.changed && act in NO_CHANGE_SCREENSHOT
-                        } else {
-                            SystemClock.sleep(waitSpec.capMs)
-                            timing.put("settle_ms", waitSpec.capMs)
-                        }
+                        actionResult to didNotChange
                     }
                     if (target == DisplayTarget.FOREGROUND) {
                         check(!foregroundInterrupted) { "PHONE_USER_INTERRUPTED: 用户已在手机端点击停止前台操作" }

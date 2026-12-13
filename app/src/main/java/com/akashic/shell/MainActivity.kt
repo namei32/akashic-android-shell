@@ -38,7 +38,7 @@ private enum class PanelMode(val id: String) { SETUP("setup"), ONBOARDING("onboa
 class MainActivity : Activity(), RemoteHost, PanelHost {
     private lateinit var prefs: ShellPrefs
     private lateinit var root: FrameLayout
-    private lateinit var panel: WebView
+    private var panel: WebView? = null
     private lateinit var pipView: AgentPipView
     private var remote: WebView? = null
     @Volatile private var panelMode: PanelMode? = null
@@ -81,6 +81,7 @@ class MainActivity : Activity(), RemoteHost, PanelHost {
     override fun onResume() {
         super.onResume()
         ShellStatus.listener = ::refreshPanel
+        AppUpdater.listener = ::refreshPanel
         PhoneBridgeController.pipListener = { _, _, _ ->
             pipView.updateState(PhoneBridgeController::currentPipState)
         }
@@ -93,6 +94,7 @@ class MainActivity : Activity(), RemoteHost, PanelHost {
 
     override fun onPause() {
         ShellStatus.listener = null
+        AppUpdater.listener = null
         PhoneBridgeController.pipListener = null
         CookieManager.getInstance().flush()
         super.onPause()
@@ -101,13 +103,13 @@ class MainActivity : Activity(), RemoteHost, PanelHost {
     override fun onDestroy() {
         background.shutdownNow()
         remote?.destroy()
-        panel.destroy()
+        panel?.destroy()
         super.onDestroy()
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        panel.setBackgroundColor(getColor(R.color.paper))
+        panel?.setBackgroundColor(getColor(R.color.paper))
         if (panelMode != null) applyBars(getColor(R.color.paper)) else syncBarsWithPage()
     }
 
@@ -123,11 +125,8 @@ class MainActivity : Activity(), RemoteHost, PanelHost {
             view.setPadding(bars.left, bars.top, bars.right, maxOf(bars.bottom, ime.bottom))
             WindowInsets.CONSUMED
         }
-        panel = createPanelWebView()
-        panel.visibility = View.GONE
         pipView = AgentPipView(this) { PhoneBridgeController.handleTakeoverTap() }
         root.addView(pipView, pipView.defaultLayoutParams())
-        root.addView(panel, fill())
         setContentView(root)
         applyBars(getColor(R.color.paper))
     }
@@ -169,25 +168,32 @@ class MainActivity : Activity(), RemoteHost, PanelHost {
         }
     }
 
+    private fun ensurePanel(): WebView = panel ?: createPanelWebView().also {
+        it.visibility = View.GONE
+        panel = it
+        root.addView(it, fill())
+    }
+
     private fun showPanel(mode: PanelMode) {
-        val reuse = panelMode != null && panel.url?.startsWith(PANEL_URL) == true
+        val panelView = ensurePanel()
+        val reuse = panelMode != null && panelView.url?.startsWith(PANEL_URL) == true
         panelMode = mode
-        if (reuse) refreshPanel() else panel.loadUrl("$PANEL_URL#${mode.id}")
-        panel.visibility = View.VISIBLE
-        panel.requestFocus()
+        if (reuse) refreshPanel() else panelView.loadUrl("$PANEL_URL#${mode.id}")
+        panelView.visibility = View.VISIBLE
+        panelView.requestFocus()
         applyBars(getColor(R.color.paper))
     }
 
     private fun hidePanel() {
         panelMode = null
-        panel.visibility = View.GONE
+        panel?.visibility = View.GONE
         remote?.requestFocus()
         syncBarsWithPage()
     }
 
     private fun refreshPanel() {
         if (panelMode == null) return
-        panel.evaluateJavascript("window.shellView && shellView.render(${panelState()})", null)
+        panel?.evaluateJavascript("window.shellView && shellView.render(${panelState()})", null)
     }
 
     override fun panelState(): String = JSONObject()
@@ -219,6 +225,7 @@ class MainActivity : Activity(), RemoteHost, PanelHost {
         .put("lastLocationSummary", DeviceEventBroker.lastLocationLabel())
         .put("deviceId", PhoneBridgeController.deviceId(this))
         .put("version", BuildInfo.VERSION)
+        .put("update", AppUpdater.stateJson(this))
         .toString()
 
     private fun notificationListenerEnabled(): Boolean {
@@ -288,7 +295,7 @@ class MainActivity : Activity(), RemoteHost, PanelHost {
     }
 
     private fun deliverConnect(reply: JSONObject) {
-        panel.evaluateJavascript("window.shellView && shellView.onConnectResult($reply)", null)
+        panel?.evaluateJavascript("window.shellView && shellView.onConnectResult($reply)", null)
     }
 
     override fun setAutoConnect(enabled: Boolean) {
@@ -519,6 +526,18 @@ class MainActivity : Activity(), RemoteHost, PanelHost {
         }
     }
 
+    override fun checkAppUpdate() {
+        AppUpdater.checkForUpdate(this)
+    }
+
+    override fun installAppUpdate() {
+        AppUpdater.downloadAndInstall(this)
+    }
+
+    override fun openInstallPermissionSettings() {
+        AppUpdater.openInstallPermissionSettings(this)
+    }
+
     private fun launch(intent: Intent): Boolean = try {
         startActivity(intent)
         true
@@ -596,11 +615,38 @@ class MainActivity : Activity(), RemoteHost, PanelHost {
         return if (session == null) "$server/" else "$server/?session=${Uri.encode(session)}"
     }
 
-    // 冷启动与热点击都走同一网页导航，不另建跨 iframe 的就绪协议。
+    // 通知点击优先走同页 popstate 切换，旧版服务端或未就绪页面自动退回整页导航。
     private fun openSession(sessionId: String) {
         val server = prefs.serverUrl ?: return
         if (panelMode != null) hidePanel()
-        ensureRemote().loadUrl("$server/?session=${Uri.encode(sessionId)}")
+        val view = ensureRemote()
+        val targetUrl = "$server/?session=${Uri.encode(sessionId)}"
+        val currentUri = view.url?.let(Uri::parse)
+        val canHotRoute = remoteLoaded &&
+            offlineReason.isEmpty() &&
+            currentUri != null &&
+            Server.sameOrigin(server, currentUri) &&
+            currentUri.path?.startsWith("/_auth") != true
+        if (!canHotRoute) {
+            view.loadUrl(targetUrl)
+            return
+        }
+        val routeUrl = "/?session=${Uri.encode(sessionId)}"
+        val script = """
+            (function() {
+                if (document.readyState === "loading") return "reload";
+                var chat = document.querySelector('.akashic-chat[data-popstate-session="1"]');
+                if (!chat || chat.getClientRects().length === 0 || chat.closest('[aria-hidden="true"]') || document.querySelector('dialog[open]')) return "reload";
+                history.replaceState(null, "", ${JSONObject.quote(routeUrl)});
+                window.dispatchEvent(new PopStateEvent("popstate"));
+                return "routed";
+            })()
+        """.trimIndent()
+        view.evaluateJavascript(script) { raw ->
+            if (raw != "\"routed\"") {
+                view.loadUrl(targetUrl)
+            }
+        }
     }
 
     private fun registerBack() {
@@ -621,7 +667,18 @@ class MainActivity : Activity(), RemoteHost, PanelHost {
             PanelMode.ONBOARDING -> finishOnboarding(false)
             PanelMode.SETUP -> closePanel()
             PanelMode.OFFLINE -> moveTaskToBack(true)
-            null -> if (view != null && view.canGoBack()) view.goBack() else moveTaskToBack(true)
+            null -> {
+                if (view != null && remoteLoaded && offlineReason.isEmpty()) {
+                    view.evaluateJavascript(CLOSE_OVERLAY_SCRIPT) { raw ->
+                        if (raw == "\"closed\"") return@evaluateJavascript
+                        if (view.canGoBack()) view.goBack() else moveTaskToBack(true)
+                    }
+                } else if (view != null && view.canGoBack()) {
+                    view.goBack()
+                } else {
+                    moveTaskToBack(true)
+                }
+            }
         }
     }
 
@@ -634,5 +691,15 @@ class MainActivity : Activity(), RemoteHost, PanelHost {
         const val PAGE_COLOR_SCRIPT = "(function(){var c=[document.body,document.documentElement]" +
             ".map(function(e){return e?getComputedStyle(e).backgroundColor:''})" +
             ".filter(function(v){return v&&v!=='transparent'&&v.indexOf('rgba(0, 0, 0, 0)')<0});return c[0]||''})()"
+        const val CLOSE_OVERLAY_SCRIPT = "(function(){" +
+            "var els=document.querySelectorAll(\"[data-chat-modal],[role='dialog'],[aria-modal='true'],[role='menu'],[role='listbox']\");" +
+            "var top=null;" +
+            "for(var i=0;i<els.length;i++){var el=els[i];" +
+            "if(el.isConnected&&el.getClientRects().length>0&&!el.closest(\"[inert],[aria-hidden='true']\"))top=el;}" +
+            "if(!top)return 'none';" +
+            "var target=(document.activeElement&&top.contains(document.activeElement))?document.activeElement:top;" +
+            "target.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',code:'Escape',keyCode:27,which:27,bubbles:true,cancelable:true}));" +
+            "return 'closed';" +
+            "})()"
     }
 }

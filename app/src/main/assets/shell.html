@@ -312,6 +312,21 @@
       </div>
     </div>
 
+    <h2>应用更新</h2>
+    <div class="card">
+      <div class="row">
+        <div class="text">
+          <div class="title" id="st-update-title">Akashic 外壳</div>
+          <div class="sub" id="st-update-sub">来源：GitHub Releases</div>
+          <div class="progress-track" id="st-update-progress-wrap" hidden><div class="progress-fill" id="st-update-progress-fill"></div></div>
+        </div>
+        <div style="display:flex;gap:8px;flex-shrink:0">
+          <button class="small" id="st-update-recheck" type="button" hidden>重查</button>
+          <button class="small" id="st-update-btn" type="button">检查更新</button>
+        </div>
+      </div>
+    </div>
+
     <p class="foot">Akashic 外壳 <span id="st-version"></span> · 聊天内容只保存在服务器上<br>长按桌面图标也可以打开这里</p>
   </section>
 
@@ -544,6 +559,69 @@
     $("st-nav-assist-toggle").checked = !!state.navHandleAssistEnabled;
     $("st-nav-assist-sub").textContent = state.navHandleAssistStatus || (state.navHandleAssistActive ? "已接管：按住底部横条唤起 Akashic" : "未接管（默认圈定即搜）");
     $("st-version").textContent = state.version || "";
+    renderUpdate();
+  }
+
+  function renderUpdate() {
+    var u = state.update || {};
+    var curVer = u.currentVersion || state.version || "-";
+    var curCode = u.currentCode ? (" (" + u.currentCode + ")") : "";
+    $("st-update-title").textContent = "Akashic 外壳 v" + curVer + curCode;
+    var status = u.status || "idle";
+    var btn = $("st-update-btn");
+    var recheck = $("st-update-recheck");
+    var progWrap = $("st-update-progress-wrap");
+    var progFill = $("st-update-progress-fill");
+    var sub = "";
+    var btnText = "检查更新";
+    var disabled = false;
+    var showRecheck = false;
+    var showProg = false;
+
+    if (status === "checking") {
+      sub = u.message || "正在从 GitHub Releases 检查更新…";
+      btnText = "检查中…";
+      disabled = true;
+    } else if (status === "up_to_date") {
+      sub = u.message || ("已是最新版本 (v" + curVer + ")");
+      btnText = "重新检查";
+    } else if (status === "available") {
+      var notes = u.notes ? (" · " + u.notes) : "";
+      var hint = (u.message && u.message.indexOf("发现新版本") !== 0) ? ("（" + u.message + "）") : "";
+      sub = "发现新版本 v" + u.latestVersion + notes + hint;
+      btnText = u.canInstallPackages === false ? "开启安装权限" : "下载并更新";
+      showRecheck = true;
+    } else if (status === "downloading") {
+      var pct = typeof u.progress === "number" ? u.progress : 0;
+      sub = "正在下载 v" + (u.latestVersion || "") + "（" + pct + "%）…";
+      btnText = "下载中…";
+      disabled = true;
+      showProg = true;
+      progFill.style.width = Math.max(0, Math.min(100, pct)) + "%";
+    } else if (status === "installing") {
+      sub = u.message || "正在校验并准备安装…";
+      btnText = "准备中…";
+      disabled = true;
+    } else if (status === "confirming") {
+      sub = u.message || "请在系统弹窗中点击「更新」";
+      btnText = "重试安装";
+      showRecheck = true;
+    } else if (status === "installed") {
+      sub = u.message || "更新已安装";
+      btnText = "检查更新";
+    } else if (status === "error") {
+      sub = u.message || "检查更新失败";
+      btnText = "重试";
+    } else {
+      sub = "来源：GitHub Releases（namei32/akashic-android-shell）";
+      btnText = "检查更新";
+    }
+
+    $("st-update-sub").textContent = sub;
+    btn.textContent = btnText;
+    btn.disabled = disabled;
+    show(recheck, showRecheck);
+    show(progWrap, showProg);
   }
 
   function renderOffline() {
@@ -650,6 +728,19 @@
   $("st-adb-pair").addEventListener("click", function () {
     shell.pairWirelessDebugging($("st-adb-code").value || "", $("st-adb-port").value || "");
   });
+  $("st-update-btn").addEventListener("click", function () {
+    var u = state.update || {};
+    var status = u.status || "idle";
+    if (status === "available") {
+      if (u.canInstallPackages === false) shell.openInstallPermissionSettings();
+      else shell.installAppUpdate();
+    } else if (status === "confirming") {
+      shell.installAppUpdate();
+    } else {
+      shell.checkAppUpdate();
+    }
+  });
+  $("st-update-recheck").addEventListener("click", function () { shell.checkAppUpdate(); });
   $("off-retry").addEventListener("click", function () { shell.retry(); });
   $("off-change").addEventListener("click", function () { $("address").value = ""; shell.changeServer(); });
   $("off-settings").addEventListener("click", function () { shell.openSettings(); });
