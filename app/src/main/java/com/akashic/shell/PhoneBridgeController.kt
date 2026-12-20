@@ -70,6 +70,8 @@ object PhoneBridgeController {
 
     @Volatile private var activeOwner: ConnectionOwner? = null
     val connected: Boolean get() = activeOwner != null
+    @Volatile var lastForegroundAttemptMs: Long = 0L
+        private set
     @Volatile var connectionError: String? = null
         private set
     @Volatile var pipMode: PipMode = PipMode.HIDDEN
@@ -867,6 +869,9 @@ object PhoneBridgeController {
                         if (a11yForWait != null) a11yForWait.withQuietWatch(block) else block()
                     val (result, unchanged) = runWithQuietWatch {
                         val beforeFingerprint = a11yForWait?.screenSignature(dispId)
+                        if (target == DisplayTarget.FOREGROUND && act != PhoneAction.WAIT) {
+                            lastForegroundAttemptMs = System.currentTimeMillis()
+                        }
                         val actionResult = runAction(context, owner, dispId, target, act, payload)
                         val textReadBack = actionResult.text?.let { matchesText(it, dispId) } == true
                         lap("action")

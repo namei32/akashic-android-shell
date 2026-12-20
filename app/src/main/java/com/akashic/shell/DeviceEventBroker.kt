@@ -21,6 +21,7 @@ import android.database.sqlite.SQLiteOpenHelper
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
+import android.media.AudioManager
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -93,7 +94,7 @@ private class EventDbHelper(context: Context) : SQLiteOpenHelper(context, "devic
  * - 接收来自 NotificationListener、UID 2000 (ProcessObserver / AppOps / MediaSession)、
  *   系统广播 (亮灭屏/充电/网络) 与 UsageStats 断点补齐的事件。
  * - 按服务端下发的声明式规则在本地过滤、脱敏、冷却去重并写入 SQLite Outbox。
- * - realtime 事件防抖直传；batch 事件攒到解锁、切 Wi-Fi 或 JobScheduler 周期窗口再统一上传。
+ * - realtime 事件首条直传；batch 事件攒到解锁、切 Wi-Fi 或 JobScheduler 周期窗口再统一上传。
  */
 object DeviceEventBroker {
     private const val TAG = "AkashicEventBroker"
@@ -118,6 +119,9 @@ object DeviceEventBroker {
     private val ioExecutor = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "AkashicEventFlush").apply { isDaemon = true }
     }
+    private val flushLock = Any()
+    private var retryDelayMs = 5_000L
+    private var failedThroughMs = 0L
     @Volatile private var scheduledFlush: ScheduledFuture<*>? = null
     @Volatile private var scheduledNetworkFix: ScheduledFuture<*>? = null
     @Volatile private var contextReceiversRegistered = false
@@ -145,7 +149,7 @@ object DeviceEventBroker {
         db = helper
         loadPersistedRules(helper)
         lastLocationPreview = runCatching {
-            helper.readableDatabase.use { rdb -> readKv(rdb, KV_LAST_LOC_SUMMARY) }.orEmpty()
+            helper.readableDatabase.let { rdb -> readKv(rdb, KV_LAST_LOC_SUMMARY) }.orEmpty()
         }.getOrDefault("")
         registerContextAdapters(app)
         syncLocationTracking(app)
@@ -174,7 +178,7 @@ object DeviceEventBroker {
         rules.addAll(parsed)
         rulesVersion = version
         runCatching {
-            helper.writableDatabase.use { wdb ->
+            helper.writableDatabase.let { wdb ->
                 saveKv(wdb, KV_RULES_VERSION, version.toString())
                 saveKv(wdb, KV_RULES_JSON, rulesArray.toString())
             }
@@ -184,7 +188,7 @@ object DeviceEventBroker {
 
     private fun loadPersistedRules(helper: EventDbHelper) {
         runCatching {
-            helper.readableDatabase.use { rdb ->
+            helper.readableDatabase.let { rdb ->
                 val verStr = readKv(rdb, KV_RULES_VERSION)
                 val jsonStr = readKv(rdb, KV_RULES_JSON)
                 if (!jsonStr.isNullOrBlank()) {
@@ -275,6 +279,28 @@ object DeviceEventBroker {
         return out
     }
 
+    // Main-thread callbacks: only close lifecycles that passed the subscription filters.
+    private val notificationRules = mutableMapOf<String, MutableSet<String>>()
+
+    fun retainNotificationRefs(active: Set<String>) {
+        notificationRules.keys.retainAll(active)
+    }
+
+    fun onNotificationRemoved(pkg: String, ref: String, reason: Int) {
+        val matched = notificationRules.remove(ref) ?: return
+        val now = System.currentTimeMillis()
+        for (rule in matchingRules("notification", pkg, now)) {
+            if (rule.id !in matched) continue
+            enqueueEvent(
+                eventId = "notif:${UUID.randomUUID()}", tsMs = now,
+                adapter = "notification", eventType = "notification_removed", ruleId = rule.id,
+                packageName = pkg, title = "通知已移除", summary = "",
+                payload = JSONObject().put("notification_ref", ref).put("removal_reason", reason),
+                delivery = rule.delivery,
+            )
+        }
+    }
+
     fun onNotificationPosted(
         packageName: String,
         appName: String,
@@ -285,22 +311,25 @@ object DeviceEventBroker {
         channelId: String,
         postTimeMs: Long,
         ongoing: Boolean,
-        notificationKey: String,
+        notificationRef: String,
+        updated: Boolean,
+        conversationRef: String?,
     ): NotificationMatchResult {
         val nowMs = if (postTimeMs > 0) postTimeMs else System.currentTimeMillis()
         var matchedAny = false
         var autoCancel = false
-        for (rule in matchingRules("notification", packageName, nowMs)) {
+        for (rule in matchingRules("notification", packageName, System.currentTimeMillis())) {
             if (rule.ignoreOngoing && ongoing) continue
             if (rule.titleRegex != null && !rule.titleRegex.matcher(title).find()) continue
             if (rule.textRegex != null && !rule.textRegex.matcher(text).find()) continue
-            val dedupeKey = "${rule.id}:$packageName:$title:$text"
+            val dedupeKey = "${rule.id}:$notificationRef:$title:$text"
+            if (!updated) cooldowns.remove(dedupeKey)
             if (!passCooldown(dedupeKey, rule.cooldownS)) continue
 
-            matchedAny = true
-            if (rule.autoCancel) autoCancel = true
             val summary = redactText(rule.redact, if (text.isNotEmpty()) text else subText)
             val payload = JSONObject()
+                .put("notification_ref", notificationRef)
+                .put("conversation_ref", conversationRef)
                 .put("app_name", appName)
                 .put("channel_id", channelId)
                 .put("category", category)
@@ -309,11 +338,11 @@ object DeviceEventBroker {
                 payload.put("sub_text", subText.take(120))
             }
             val eventTitle = if (rule.redact == "metadata_only") appName else "${appName}${if (title.isNotEmpty()) " · $title" else ""}"
-            enqueueEvent(
+            val queued = enqueueEvent(
                 eventId = "notif:${UUID.randomUUID()}",
                 tsMs = nowMs,
                 adapter = "notification",
-                eventType = "notification_posted",
+                eventType = if (updated) "notification_updated" else "notification_posted",
                 ruleId = rule.id,
                 packageName = packageName,
                 title = eventTitle,
@@ -321,6 +350,11 @@ object DeviceEventBroker {
                 payload = payload,
                 delivery = rule.delivery,
             )
+            if (queued) {
+                notificationRules.getOrPut(notificationRef) { mutableSetOf() }.add(rule.id)
+                matchedAny = true
+                if (rule.autoCancel) autoCancel = true
+            }
         }
         return NotificationMatchResult(matchedAny, autoCancel)
     }
@@ -336,6 +370,9 @@ object DeviceEventBroker {
         when (adapter) {
             "foreground" -> {
                 lastUid2000ForegroundAtMs = System.currentTimeMillis()
+                // ShellHelper.checkForegroundChange samples only Display.DEFAULT_DISPLAY.
+                payload.put("display_id", 0).put("display_scope", "default")
+                    .put("actor", "unknown")
                 if (eventType == "app_session") {
                     advanceUsageCursorMonotonic(tsMs)
                 }
@@ -432,6 +469,16 @@ object DeviceEventBroker {
             .put("title", mediaTitle)
             .put("artist", artist)
             .put("album", album)
+            .put("display_scope", "unknown")
+            .put("actor", "unknown")
+        // MediaSession has no display id. A package match is a hint, not proof of origin.
+        PhoneBridgeController.virtualDisplayId?.let { id ->
+            val top = runCatching { ShellHelperHub.shell?.topActivity(id) }.getOrNull()
+            if (top?.substringBefore('/') == packageName) payload.put("virtual_display_match", true)
+        }
+        appContext?.getSystemService(AudioManager::class.java)?.let { audio ->
+            runCatching { payload.put("audio_mode", audio.mode).put("music_active", audio.isMusicActive) }
+        }
         for (rule in matchingRules("media", packageName, tsMs)) {
             val label = resolveAppLabel(packageName)
             val title = if (mediaTitle.isNotEmpty()) "$label [$stateLabel] $mediaTitle" else "$label [$stateLabel]"
@@ -445,9 +492,11 @@ object DeviceEventBroker {
                 eventType = "media_$stateLabel",
                 ruleId = rule.id,
                 packageName = packageName,
-                title = title,
+                title = if (rule.redact == "metadata_only") "$label [$stateLabel]" else title,
                 summary = redactText(rule.redact, summary),
-                payload = payload,
+                payload = if (rule.redact == "metadata_only") {
+                    JSONObject().put("display_scope", "unknown").put("actor", "unknown").put("state", stateLabel)
+                } else payload,
                 delivery = rule.delivery,
             )
         }
@@ -456,11 +505,17 @@ object DeviceEventBroker {
     private fun advanceUsageCursorMonotonic(tsMs: Long) {
         val helper = db ?: return
         runCatching {
-            helper.writableDatabase.use { wdb ->
+            helper.writableDatabase.let { wdb ->
                 val cur = readKv(wdb, KV_USAGE_CURSOR)?.toLongOrNull() ?: 0L
                 if (tsMs > cur) saveKv(wdb, KV_USAGE_CURSOR, tsMs.toString())
             }
         }
+    }
+
+    fun onInterruptionFilter(filter: Int) {
+        if (filter <= 0) return
+        onDeviceContextEvent("interruption_filter_changed", "勿扰模式", "interruption_filter=$filter",
+            JSONObject().put("interruption_filter", filter), filter.toString())
     }
 
     private fun onDeviceContextEvent(
@@ -557,6 +612,14 @@ object DeviceEventBroker {
     ): Boolean {
         val ctx = appContext ?: return false
         val helper = db ?: EventDbHelper(ctx).also { db = it }
+        if (adapter == "foreground" || adapter == "media") {
+            val attempt = PhoneBridgeController.lastForegroundAttemptMs
+            val start = payload.optLong("entered_at_ms", tsMs)
+            if (attempt > 0 && attempt in (start - 5_000L)..tsMs) {
+                payload.put("agent_foreground_overlap", true)
+            }
+        }
+        payload.put("bridge_connected", PhoneBridgeController.connected)
         val full = JSONObject()
             .put("event_id", eventId)
             .put("ts_ms", tsMs)
@@ -569,7 +632,7 @@ object DeviceEventBroker {
             .put("payload", payload)
 
         val inserted = runCatching {
-            helper.writableDatabase.use { wdb ->
+            helper.writableDatabase.let { wdb ->
                 val cv = ContentValues().apply {
                     put("event_id", eventId)
                     put("ts_ms", tsMs)
@@ -583,7 +646,7 @@ object DeviceEventBroker {
                 if (rowId >= 0L) {
                     runCatching {
                         wdb.execSQL(
-                            "DELETE FROM outbox WHERE event_id IN (SELECT event_id FROM outbox ORDER BY created_at_ms DESC LIMIT -1 OFFSET ?)",
+                            "DELETE FROM outbox WHERE event_id IN (SELECT event_id FROM outbox ORDER BY (delivery='realtime') DESC, created_at_ms DESC, rowid DESC LIMIT -1 OFFSET ?)",
                             arrayOf(MAX_OUTBOX_ROWS)
                         )
                     }.onFailure {
@@ -597,25 +660,46 @@ object DeviceEventBroker {
         }.getOrDefault(false)
 
         if (inserted && delivery == "realtime") {
-            scheduleDebouncedFlush("realtime", 500L)
+            scheduleFlush("realtime", 0L)
         }
         return inserted
     }
 
     fun flushAsync(reason: String) {
-        scheduleDebouncedFlush(reason, 150L)
+        scheduleFlush(reason, 150L)
     }
 
-    private fun scheduleDebouncedFlush(reason: String, delayMs: Long) {
+    private fun scheduleFlush(reason: String, delayMs: Long) {
         synchronized(this) {
-            scheduledFlush?.cancel(false)
+            // Keep the earliest deadline even during a continuous notification burst.
+            scheduledFlush?.let { pending ->
+                if (!pending.isDone && pending.getDelay(TimeUnit.MILLISECONDS) <= delayMs) return
+                pending.cancel(false)
+            }
             scheduledFlush = ioExecutor.schedule({
-                runCatching { flushNow(reason) }
+                synchronized(this) { scheduledFlush = null }
+                flushNow(reason)
             }, delayMs, TimeUnit.MILLISECONDS)
         }
     }
 
-    internal fun flushNow(reason: String): Boolean {
+    internal fun flushNow(reason: String): Boolean = synchronized(flushLock) {
+        val started = System.currentTimeMillis()
+        val success = runCatching { uploadBatch(reason) }
+            .onFailure { Log.w(TAG, "Event upload deferred", it) }.getOrDefault(false)
+        if (success) {
+            retryDelayMs = 5_000L
+        } else {
+            failedThroughMs = started
+            if (retryDelayMs <= 120_000L) {
+                scheduleFlush("retry", retryDelayMs)
+                retryDelayMs *= 2
+            }
+        }
+        success
+    }
+
+    private fun uploadBatch(reason: String): Boolean {
         val ctx = appContext ?: return false
         val server = ShellPrefs(ctx).serverUrl ?: return false
         val helper = db ?: return false
@@ -623,19 +707,32 @@ object DeviceEventBroker {
         val nowMs = System.currentTimeMillis()
         val helperAlive = ShellHelperHub.shell?.asBinder()?.isBinderAlive == true
         val uid2000FgHealthy = helperAlive && lastUid2000ForegroundAtMs > 0L && (nowMs - lastUid2000ForegroundAtMs) < 2 * 3600_000L
-        if (!uid2000FgHealthy) {
+        if (!uid2000FgHealthy && reason !in setOf("realtime", "drain", "retry")) {
             catchUpUsageStats(ctx)
         }
 
         val batch = ArrayList<Pair<String, JSONObject>>()
-        runCatching {
-            helper.readableDatabase.use { rdb ->
-                rdb.rawQuery("SELECT event_id, payload_json FROM outbox ORDER BY created_at_ms ASC LIMIT 100", null).use { c ->
-                    while (c.moveToNext()) {
-                        val id = c.getString(0)
-                        val obj = runCatching { JSONObject(c.getString(1)) }.getOrNull() ?: continue
-                        batch.add(id to obj)
-                    }
+        helper.readableDatabase.let { rdb ->
+            val query = """SELECT event_id, payload_json, created_at_ms, delivery FROM outbox
+                ORDER BY (delivery='realtime') DESC, created_at_ms ASC, rowid ASC LIMIT 100"""
+            rdb.rawQuery(query, null).use { c ->
+                while (c.moveToNext()) {
+                    val id = c.getString(0)
+                    val obj = runCatching { JSONObject(c.getString(1)) }.getOrNull() ?: continue
+                    val eventTime = obj.optLong("ts_ms", nowMs)
+                    val queuedAt = c.getLong(2)
+                    val payload = obj.getJSONObject("payload")
+                    val delayed = nowMs - queuedAt > 30_000L
+                    val connected = PhoneBridgeController.connected
+                    val reconnected = payload.has("bridge_connected") && !payload.optBoolean("bridge_connected") && connected
+                    payload.put("original_ts_ms", eventTime)
+                        .put("queued_at_ms", queuedAt)
+                        .put("upload_attempt_ms", nowMs)
+                        .put("queue_delay_ms", (nowMs - queuedAt).coerceAtLeast(0))
+                        .put("delivery", c.getString(3))
+                        .put("bridge_connected_at_upload", connected)
+                        .put("backfill", payload.optBoolean("backfill") || delayed || reconnected || queuedAt <= failedThroughMs)
+                    batch.add(id to obj)
                 }
             }
         }
@@ -664,10 +761,12 @@ object DeviceEventBroker {
                 }
                 val respText = conn.inputStream.bufferedReader().use { it.readText() }
                 val resp = runCatching { JSONObject(respText) }.getOrNull()
-                if (resp != null && resp.has("rules") && resp.optInt("rules_version", 0) > rulesVersion) {
+                // accepted counts newly inserted events only; retried IDs can yield zero.
+                if (resp == null || !resp.optBoolean("ok")) return false
+                if (resp.has("rules") && resp.optInt("rules_version", 0) > rulesVersion) {
                     applyRules(resp.optInt("rules_version", 1), resp.getJSONArray("rules"))
                 }
-                helper.writableDatabase.use { wdb ->
+                helper.writableDatabase.let { wdb ->
                     wdb.beginTransaction()
                     try {
                         for ((id, _) in batch) {
@@ -678,6 +777,7 @@ object DeviceEventBroker {
                         wdb.endTransaction()
                     }
                 }
+                if (batch.size == 100) scheduleFlush("drain", 0L)
                 Log.i(TAG, "Flushed ${batch.size} events ($reason)")
                 true
             } finally {
@@ -697,7 +797,7 @@ object DeviceEventBroker {
         val helper = db ?: return
         val nowMs = System.currentTimeMillis()
         val lastCursor = runCatching {
-            helper.readableDatabase.use { rdb -> readKv(rdb, KV_USAGE_CURSOR)?.toLongOrNull() }
+            helper.readableDatabase.let { rdb -> readKv(rdb, KV_USAGE_CURSOR)?.toLongOrNull() }
         }.getOrNull() ?: (nowMs - 3600_000L)
         val beginMs = lastCursor.coerceAtLeast(nowMs - 12 * 3600_000L)
         if (nowMs - beginMs < 30_000L) return
@@ -729,7 +829,8 @@ object DeviceEventBroker {
                             packageName = pkg,
                             title = title,
                             summary = pkg,
-                            payload = JSONObject().put("duration_s", durS).put("entered_at_ms", started).put("source", "usage_stats"),
+                            payload = JSONObject().put("duration_s", durS).put("entered_at_ms", started).put("source", "usage_stats")
+                                .put("display_scope", "unknown").put("actor", "unknown").put("backfill", true),
                             delivery = rule.delivery,
                         )
                     }
@@ -737,7 +838,7 @@ object DeviceEventBroker {
             }
         }
         runCatching {
-            helper.writableDatabase.use { wdb -> saveKv(wdb, KV_USAGE_CURSOR, latestTs.toString()) }
+            helper.writableDatabase.let { wdb -> saveKv(wdb, KV_USAGE_CURSOR, latestTs.toString()) }
         }
     }
 
@@ -747,6 +848,8 @@ object DeviceEventBroker {
         contextReceiversRegistered = true
 
         val filter = IntentFilter().apply {
+            addAction(AudioManager.RINGER_MODE_CHANGED_ACTION)
+            addAction(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
             addAction(Intent.ACTION_USER_PRESENT)
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_POWER_CONNECTED)
@@ -755,6 +858,13 @@ object DeviceEventBroker {
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
                 when (intent.action) {
+                    AudioManager.RINGER_MODE_CHANGED_ACTION -> {
+                        val mode = intent.getIntExtra(AudioManager.EXTRA_RINGER_MODE, -1)
+                        if (mode >= 0) onDeviceContextEvent("ringer_mode_changed", "响铃模式", "ringer_mode=$mode",
+                            JSONObject().put("ringer_mode", mode), mode.toString())
+                    }
+                    AudioManager.ACTION_AUDIO_BECOMING_NOISY -> onDeviceContextEvent(
+                        "audio_becoming_noisy", "音频输出可能切换到外放", "audio_becoming_noisy", JSONObject())
                     Intent.ACTION_USER_PRESENT -> {
                         onDeviceContextEvent("screen_unlock", "手机已解锁", "screen_unlock", JSONObject().put("screen", "unlocked"))
                         flushAsync("unlock")
@@ -828,7 +938,7 @@ object DeviceEventBroker {
         if (bssid.isNotEmpty()) payload.put("bssid", bssid)
         val title = if (ssid.isNotEmpty()) "连接 Wi-Fi：$ssid" else "网络切换：$transport"
         onDeviceContextEvent("network_changed", title, summary, payload)
-        if (transport == "wifi") flushAsync("wifi")
+        flushAsync(if (transport == "wifi") "wifi" else "network_changed")
         scheduleNetworkLocationSample(transport, ssid)
     }
 
@@ -1030,7 +1140,7 @@ object DeviceEventBroker {
         val manual = trigger == "manual"
 
         val prev = runCatching {
-            helper.readableDatabase.use { rdb ->
+            helper.readableDatabase.let { rdb ->
                 Triple(
                     readKv(rdb, KV_LAST_LOC_LAT)?.toDoubleOrNull(),
                     readKv(rdb, KV_LAST_LOC_LON)?.toDoubleOrNull(),
@@ -1111,7 +1221,7 @@ object DeviceEventBroker {
         if (enqueuedAny) {
             lastLocationPreview = fullSummary
             runCatching {
-                helper.writableDatabase.use { wdb ->
+                helper.writableDatabase.let { wdb ->
                     saveKv(wdb, KV_LAST_LOC_LAT, lat.toString())
                     saveKv(wdb, KV_LAST_LOC_LON, lon.toString())
                     saveKv(wdb, KV_LAST_LOC_NET, netSummary)

@@ -11,8 +11,8 @@ android {
         applicationId = "com.akashic.shell"
         minSdk = 30
         targetSdk = 36
-        versionCode = 32
-        versionName = "0.8.3"
+        versionCode = 33
+        versionName = "0.8.4"
     }
 
     buildFeatures {
