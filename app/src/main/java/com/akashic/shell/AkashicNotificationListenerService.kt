@@ -13,6 +13,9 @@ import android.os.HandlerThread
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.util.Log
+import java.security.SecureRandom
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 
 /**
  * 零轮询系统通知与媒体会话监听适配器：
@@ -26,10 +29,30 @@ class AkashicNotificationListenerService : NotificationListenerService() {
     private val mediaCallbacks = HashMap<String, Pair<MediaController, MediaController.Callback>>()
     private val lastMediaState = HashMap<String, String>()
 
+    private val activeRefs = mutableSetOf<String>()
+    private val refKey by lazy {
+        val prefs = getSharedPreferences("notification_refs", MODE_PRIVATE)
+        val seed = prefs.getString("seed", null) ?: ByteArray(32).also {
+            SecureRandom().nextBytes(it)
+        }.toHex().also { prefs.edit().putString("seed", it).apply() }
+        SecretKeySpec(seed.toByteArray(), "HmacSHA256")
+    }
+
+    private fun ByteArray.toHex() = joinToString("") { "%02x".format(it) }
+    private fun ref(value: String) = Mac.getInstance("HmacSHA256").run {
+        init(refKey)
+        doFinal(value.toByteArray()).toHex()
+    }
+
     override fun onListenerConnected() {
         super.onListenerConnected()
         Log.i(TAG, "NotificationListener connected")
         DeviceEventBroker.init(applicationContext)
+        // Rebinding is not a new post. Seed identity only, never replay visible content.
+        activeRefs.clear()
+        runCatching { activeNotifications }.getOrNull()?.forEach { activeRefs.add(ref(it.key)) }
+        DeviceEventBroker.retainNotificationRefs(activeRefs)
+        onInterruptionFilterChanged(currentInterruptionFilter)
         startMediaObserver()
     }
 
@@ -134,7 +157,18 @@ class AkashicNotificationListenerService : NotificationListenerService() {
         DeviceEventBroker.onMediaStateChanged(pkg, stateLabel, title, artist, album)
     }
 
-    override fun onNotificationPosted(sbn: StatusBarNotification?) {
+    override fun onInterruptionFilterChanged(interruptionFilter: Int) {
+        DeviceEventBroker.onInterruptionFilter(interruptionFilter)
+    }
+
+    override fun onNotificationRemoved(sbn: StatusBarNotification?, rankingMap: RankingMap?, reason: Int) {
+        val key = sbn?.key ?: return
+        val id = ref(key)
+        activeRefs.remove(id)
+        DeviceEventBroker.onNotificationRemoved(sbn.packageName, id, reason)
+    }
+
+    override fun onNotificationPosted(sbn: StatusBarNotification?, rankingMap: RankingMap?) {
         if (sbn == null) return
         val pkg = sbn.packageName ?: return
         if (pkg == packageName) return
@@ -159,6 +193,12 @@ class AkashicNotificationListenerService : NotificationListenerService() {
             packageManager.getApplicationLabel(ai).toString()
         }.getOrDefault(pkg)
 
+        val key = sbn.key ?: return
+        val id = ref(key)
+        val ranking = Ranking()
+        val conversation = if (rankingMap?.getRanking(key, ranking) == true && ranking.isConversation) {
+            ranking.channel?.conversationId?.takeIf { it.isNotBlank() }
+        } else null
         val result = DeviceEventBroker.onNotificationPosted(
             packageName = pkg,
             appName = appName,
@@ -166,10 +206,12 @@ class AkashicNotificationListenerService : NotificationListenerService() {
             text = bodyText,
             subText = subText,
             category = notif.category ?: "",
-            channelId = notif.channelId ?: "",
+            channelId = if (conversation == null) notif.channelId.orEmpty() else "",
             postTimeMs = sbn.postTime,
             ongoing = ongoing,
-            notificationKey = sbn.key ?: "",
+            notificationRef = id,
+            updated = !activeRefs.add(id),
+            conversationRef = conversation?.let { ref("conversation:${sbn.uid}:$pkg:$it") },
         )
         if (result.autoCancel && !ongoing) {
             runCatching { cancelNotification(sbn.key) }
