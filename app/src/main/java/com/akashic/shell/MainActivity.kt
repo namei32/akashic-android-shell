@@ -29,6 +29,7 @@ import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import android.widget.Toast
 import android.window.OnBackInvokedDispatcher
+import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.Executors
 
@@ -199,6 +200,7 @@ class MainActivity : Activity(), RemoteHost, PanelHost {
     override fun panelState(): String = JSONObject()
         .put("mode", panelMode?.id ?: "")
         .put("server", prefs.serverUrl ?: "")
+        .put("servers", JSONArray(prefs.serverUrls))
         .put("autoConnect", prefs.autoConnect)
         .put("hasServer", prefs.serverUrl != null && remoteLoaded)
         .put("offlineReason", offlineReason)
@@ -292,6 +294,43 @@ class MainActivity : Activity(), RemoteHost, PanelHost {
             }
         }
         deliverConnect(reply)
+    }
+
+    override fun addServer(address: String) {
+        val normalized = Server.normalize(address)
+        if (normalized == null) {
+            deliverConnect(JSONObject().put("ok", false).put("error", "请输入完整服务器地址，如 https://your-server.example 或 http://服务器IP:2236"))
+            return
+        }
+        prefs.addServerUrl(normalized)
+        refreshPanel()
+    }
+
+    override fun removeServer(address: String) {
+        prefs.removeServerUrl(address)
+        refreshPanel()
+    }
+
+    override fun probeServers() {
+        val servers = prefs.serverUrls
+        background.execute {
+            val results = JSONObject()
+            for (url in servers) {
+                val start = System.currentTimeMillis()
+                val res = Server.probe(url)
+                val cost = System.currentTimeMillis() - start
+                val item = JSONObject().put("latencyMs", cost)
+                when (res) {
+                    ProbeResult.Ready -> item.put("ok", true)
+                    ProbeResult.NotAkashic -> item.put("ok", false).put("error", "不是 Akashic")
+                    is ProbeResult.Unreachable -> item.put("ok", false).put("error", res.reason)
+                }
+                results.put(url, item)
+            }
+            runOnUiThread {
+                panel?.evaluateJavascript("window.shellView && shellView.onServersProbed($results)", null)
+            }
+        }
     }
 
     private fun deliverConnect(reply: JSONObject) {
