@@ -8,6 +8,7 @@ class ShellPrefs(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences("shell", Context.MODE_PRIVATE)
 
     val serverUrl: String? get() = prefs.getString(KEY_SERVER, null)
+    val serverUrls: List<String> get() = synchronized(prefs) { ServerListHelper.parse(prefs.getString(KEY_SERVERS, null), serverUrl) }
     val autoConnect: Boolean get() = prefs.getBoolean(KEY_AUTO_CONNECT, false)
     val notificationCursor: JSONObject? get() = prefs.getString(KEY_CURSOR, null)?.let(::JSONObject)
     val onboardingDone: Boolean get() = prefs.getBoolean(KEY_ONBOARDING, false)
@@ -23,9 +24,25 @@ class ShellPrefs(context: Context) {
 
     // Activity 与 Service 共用同一个 SharedPreferences 锁，切换地址与保存进度不能交错。
     fun selectServer(url: String, autoConnect: Boolean) = synchronized(prefs) {
-        val edit = prefs.edit().putString(KEY_SERVER, url).putBoolean(KEY_AUTO_CONNECT, autoConnect)
+        val nextList = ServerListHelper.add(serverUrls, url)
+        val edit = prefs.edit()
+            .putString(KEY_SERVER, url)
+            .putString(KEY_SERVERS, ServerListHelper.serialize(nextList))
+            .putBoolean(KEY_AUTO_CONNECT, autoConnect)
         if (url != serverUrl) edit.remove(KEY_CURSOR)
         check(edit.commit()) { "服务器地址保存失败" }
+    }
+
+    fun addServerUrl(url: String): List<String> = synchronized(prefs) {
+        val nextList = ServerListHelper.add(serverUrls, url)
+        check(prefs.edit().putString(KEY_SERVERS, ServerListHelper.serialize(nextList)).commit()) { "服务器列表保存失败" }
+        nextList
+    }
+
+    fun removeServerUrl(url: String): List<String> = synchronized(prefs) {
+        val nextList = ServerListHelper.remove(serverUrls, url)
+        check(prefs.edit().putString(KEY_SERVERS, ServerListHelper.serialize(nextList)).commit()) { "服务器列表保存失败" }
+        nextList
     }
 
     fun setAutoConnect(enabled: Boolean) {
@@ -88,6 +105,7 @@ class ShellPrefs(context: Context) {
     private companion object {
         const val KEY_AUTO_CONNECT = "auto_connect"
         const val KEY_SERVER = "server_url"
+        const val KEY_SERVERS = "server_urls"
         const val KEY_CURSOR = "notification_sequences"
         const val KEY_ONBOARDING = "onboarding_done"
         const val KEY_WANTED = "notifications_wanted"

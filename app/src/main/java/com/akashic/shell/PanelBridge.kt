@@ -8,6 +8,9 @@ import android.webkit.JavascriptInterface
 interface PanelHost {
     fun panelState(): String
     fun connect(address: String, autoConnect: Boolean)
+    fun addServer(address: String)
+    fun removeServer(address: String)
+    fun probeServers()
     fun setAutoConnect(enabled: Boolean)
     fun finishSetup()
     fun closePanel()
@@ -43,6 +46,9 @@ class PanelBridge(private val host: PanelHost) {
 
     @JavascriptInterface fun state(): String = host.panelState()
     @JavascriptInterface fun connect(address: String, autoConnect: Boolean) = post { host.connect(address, autoConnect) }
+    @JavascriptInterface fun addServer(address: String) = post { host.addServer(address) }
+    @JavascriptInterface fun removeServer(address: String) = post { host.removeServer(address) }
+    @JavascriptInterface fun probeServers() = post { host.probeServers() }
     @JavascriptInterface fun setAutoConnect(enabled: Boolean) = post { host.setAutoConnect(enabled) }
     @JavascriptInterface fun finishSetup() = post { host.finishSetup() }
     @JavascriptInterface fun close() = post { host.closePanel() }

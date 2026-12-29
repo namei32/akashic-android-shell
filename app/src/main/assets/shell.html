@@ -95,6 +95,17 @@
   .confirm.open { display: block; }
   .confirm .buttons { display: flex; gap: 8px; margin-top: 12px; }
   .confirm .buttons button { flex: 1; padding: 11px; }
+  .srv-head { display: flex; align-items: center; justify-content: space-between; margin: 22px 0 8px; }
+  .srv-head h2 { margin: 0; }
+  .srv-row { display: flex; align-items: center; gap: 10px; padding: 12px 14px; }
+  .srv-row + .srv-row { border-top: 1px solid var(--line); }
+  .srv-info { flex: 1; min-width: 0; }
+  .srv-url { font-weight: 550; font-size: 14px; overflow-wrap: anywhere; }
+  .srv-meta { font-size: 12px; color: var(--muted); margin-top: 2px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .badge { font-size: 11px; padding: 2px 6px; border-radius: 6px; background: var(--soft); color: var(--action); font-weight: 600; }
+  .srv-btns { display: flex; gap: 6px; flex: none; }
+  button.tiny { width: auto; padding: 7px 11px; border-radius: 9px; font-size: 13px; background: var(--soft); color: var(--action); }
+  button.tiny.danger { background: var(--error-bg); color: var(--error); }
   [hidden] { display: none !important; }
 </style>
 </head>
@@ -116,10 +127,17 @@
       <div id="setup-notice" class="notice" role="status" hidden></div>
       <div class="actions">
         <button id="connect" class="primary" type="submit">连接</button>
-
+        <button id="add-server" class="secondary" type="button">添加到列表</button>
         <button id="setup-cancel" class="secondary" type="button" hidden>取消</button>
       </div>
     </form>
+    <div id="server-list-wrap" hidden>
+      <div class="srv-head">
+        <h2>已保存的地址</h2>
+        <button class="tiny" id="probe-all" type="button">检测全部</button>
+      </div>
+      <div class="card" id="server-list"></div>
+    </div>
   </section>
 
   <section data-mode="onboarding">
@@ -338,6 +356,10 @@
       <p class="hint" id="off-server"></p>
       <p class="hint">请确认当前网络能访问该地址，并且 Akashic 正在运行。</p>
     </div>
+    <div id="off-server-wrap" hidden>
+      <h2>切换其他已保存地址</h2>
+      <div class="card" id="off-server-list"></div>
+    </div>
     <div class="spacer"></div>
     <div class="actions">
       <button id="off-retry" class="primary" type="button">重试</button>
@@ -352,6 +374,8 @@
   var shell = window.AkashicShell;
   var $ = function (id) { return document.getElementById(id); };
   var state = {};
+  var probeMap = {};
+  var probing = false;
 
   function readState() {
     try { return JSON.parse(shell.state()); } catch (e) { return {}; }
@@ -372,6 +396,70 @@
     return ["已在系统中关闭", "去设置"];
   }
 
+  function buildServerRows(container, list, skipCurrent) {
+    container.innerHTML = "";
+    var items = (list || []).filter(function (u) { return !skipCurrent || u !== state.server; });
+    items.forEach(function (url) {
+      var row = document.createElement("div");
+      row.className = "srv-row";
+
+      var info = document.createElement("div");
+      info.className = "srv-info";
+
+      var urlEl = document.createElement("div");
+      urlEl.className = "srv-url";
+      urlEl.textContent = url;
+
+      var meta = document.createElement("div");
+      meta.className = "srv-meta";
+      if (url === state.server) {
+        var cur = document.createElement("span");
+        cur.className = "badge";
+        cur.textContent = "当前";
+        meta.append(cur);
+      }
+      var p = probeMap[url];
+      var dot = document.createElement("span");
+      dot.className = "dot" + (p ? (p.ok ? " live" : " bad") : (probing ? " busy" : ""));
+      var statusText = p ? (p.ok ? ("可用 · " + p.latencyMs + "ms") : ("不可达：" + (p.error || "失败"))) : (probing ? "检测中…" : "未检测");
+      meta.append(dot, document.createTextNode(statusText));
+
+      info.append(urlEl, meta);
+
+      var btns = document.createElement("div");
+      btns.className = "srv-btns";
+
+      var connBtn = document.createElement("button");
+      connBtn.className = "tiny";
+      connBtn.type = "button";
+      connBtn.textContent = "连接";
+      connBtn.addEventListener("click", function () {
+        $("address").value = url;
+        setNotice("", "");
+        $("connect").disabled = true;
+        $("connect").textContent = "正在连接…";
+        shell.connect(url, $("auto-connect").checked);
+      });
+      btns.append(connBtn);
+
+      if (!skipCurrent) {
+        var delBtn = document.createElement("button");
+        delBtn.className = "tiny danger";
+        delBtn.type = "button";
+        delBtn.textContent = "删除";
+        delBtn.addEventListener("click", function () {
+          delete probeMap[url];
+          shell.removeServer(url);
+        });
+        btns.append(delBtn);
+      }
+
+      row.append(info, btns);
+      container.append(row);
+    });
+    return items.length;
+  }
+
   function renderSetup(entering) {
     if (entering) {
       $("address").value = state.server || "";
@@ -379,6 +467,11 @@
     }
     $("setup-title").textContent = state.hasServer ? "更换服务器" : "连接到 Akashic";
     show($("setup-cancel"), !!state.hasServer);
+    var servers = state.servers || [];
+    var count = buildServerRows($("server-list"), servers, false);
+    show($("server-list-wrap"), count > 0);
+    $("probe-all").disabled = probing;
+    $("probe-all").textContent = probing ? "检测中…" : "检测全部";
   }
 
   function capabilitySummary() {
@@ -627,6 +720,8 @@
   function renderOffline() {
     $("off-reason").textContent = state.offlineReason || "网络错误";
     $("off-server").textContent = state.server ? "服务器：" + state.server : "";
+    var count = buildServerRows($("off-server-list"), state.servers || [], true);
+    show($("off-server-wrap"), count > 0);
   }
 
   function render(next) {
@@ -682,6 +777,22 @@
     $("address").removeAttribute("aria-invalid");
   });
   $("setup-cancel").addEventListener("click", function () { shell.close(); });
+  $("add-server").addEventListener("click", function () {
+    var value = $("address").value.trim();
+    if (!value) {
+      $("address").setAttribute("aria-invalid", "true");
+      setNotice("error", "请先输入服务器地址");
+      return;
+    }
+    setNotice("", "");
+    shell.addServer(value);
+  });
+  $("probe-all").addEventListener("click", function () {
+    if (probing) return;
+    probing = true;
+    renderSetup(false);
+    shell.probeServers();
+  });
 
   $("ob-perm").addEventListener("click", function () { shell.requestNotificationPermission(); });
   $("ob-battery").addEventListener("click", function () { shell.requestBatteryExemption(); });
@@ -745,7 +856,14 @@
   $("off-change").addEventListener("click", function () { $("address").value = ""; shell.changeServer(); });
   $("off-settings").addEventListener("click", function () { shell.openSettings(); });
 
-  window.shellView = { render: render, onConnectResult: onConnectResult };
+  function onServersProbed(results) {
+    probing = false;
+    probeMap = results || {};
+    if (state.mode === "setup") renderSetup(false);
+    if (state.mode === "offline") renderOffline();
+  }
+
+  window.shellView = { render: render, onConnectResult: onConnectResult, onServersProbed: onServersProbed };
   render();
 })();
 </script>
